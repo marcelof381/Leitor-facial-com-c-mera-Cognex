@@ -4,3 +4,5 @@ av
 opencv-python>=4.8
 numpy
 pillow
+streamlit
+opencv-python

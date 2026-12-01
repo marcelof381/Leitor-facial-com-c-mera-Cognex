@@ -1,29 +1,48 @@
 """
-Sistema de reconhecimento facial AO VIVO com Streamlit + OpenCV (YuNet + SFace).
+Sistema de reconhecimento facial AO VIVO com Streamlit + OpenCV (YuNet + SFace),
+usando a câmera industrial Cognex In-Sight (via FTP) como fonte de vídeo, em vez
+da webcam do notebook.
 
-- Aba "Ao vivo": vídeo da webcam com caixa, nome e status em tempo real.
-- Aba "Cadastrar": foto (câmera ou arquivo) + nome.
+- Aba "Ao vivo": puxa imagem da câmera Cognex continuamente, com caixa, nome e
+  status em tempo real.
+- Aba "Cadastrar": foto (upload de arquivo, ou captura da própria Cognex) + nome.
 - Aba "Cadastros": lista e remove pessoas.
 
 Não depende de dlib/face_recognition. Os modelos ONNX são baixados na primeira execução.
 
+IMPORTANTE - antes de rodar:
+    1. Preencha CAMERA_IP, CAMERA_USER e CAMERA_PASSWORD logo abaixo com os
+       dados da sua câmera Cognex (mesmo IP que você usa no In-Sight Explorer).
+    2. Deixe a câmera com um job carregado, "Online" e com Trigger em modo
+       "Continuous" no In-Sight Explorer.
+    3. Feche o In-Sight Explorer no PC (ou desconecte da câmera) antes de
+       rodar este app - a câmera só aceita uma conexão de rede por vez.
+
 Rodar:  streamlit run app.py
 """
+import io
 import json
-import threading
 import time
-import urllib.request
+from ftplib import FTP
 from pathlib import Path
 
-import av
 import cv2
 import numpy as np
 import streamlit as st
+import urllib.request
 from PIL import Image, ImageDraw, ImageFont
-from streamlit_webrtc import VideoProcessorBase, webrtc_streamer
 
 # ----------------------------------------------------------------------------
-# Configuração
+# Configuração da câmera Cognex
+# ----------------------------------------------------------------------------
+CAMERA_IP = "192.168.1.4"      # <-- IP real da sua ISM1020
+CAMERA_USER = "admin"           # usuário padrão do In-Sight, normalmente "admin"
+CAMERA_PASSWORD = ""             # senha, se tiver (de fábrica costuma ser vazio)
+NOME_ARQUIVO_IMAGEM = "image.bmp"   # nome padrão que a câmera expõe via FTP
+TIMEOUT_FTP = 5  # segundos
+
+# ----------------------------------------------------------------------------
+# Configuração geral
 # ----------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent
 MODELS_DIR = BASE_DIR / "models"
@@ -41,15 +60,33 @@ MODEL_URLS = {
 }
 
 COSINE_THRESHOLD_PADRAO = 0.363  # valor recomendado pelo autor do SFace
-ANALISAR_A_CADA_N_FRAMES = 2     # reduz carga de CPU; os frames intermediários reusam a última análise
-RTC_CONFIG = {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+INTERVALO_ENTRE_FRAMES = 0.3      # segundos entre cada atualização de imagem da câmera
 
 for d in (MODELS_DIR, IMAGES_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 
 # ----------------------------------------------------------------------------
-# Modelos (funções sem dependência do Streamlit: são usadas em thread de vídeo)
+# Câmera Cognex (FTP)
+# ----------------------------------------------------------------------------
+def pegar_frame_cognex() -> np.ndarray | None:
+    """Baixa a imagem atual da câmera Cognex via FTP e devolve como array OpenCV (BGR)."""
+    try:
+        buffer = io.BytesIO()
+        ftp = FTP()
+        ftp.connect(CAMERA_IP, 21, timeout=TIMEOUT_FTP)
+        ftp.login(CAMERA_USER, CAMERA_PASSWORD)
+        ftp.retrbinary(f"RETR {NOME_ARQUIVO_IMAGEM}", buffer.write)
+        ftp.quit()
+        dados = buffer.getvalue()
+        imagem_np = np.frombuffer(dados, dtype=np.uint8)
+        return cv2.imdecode(imagem_np, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+# ----------------------------------------------------------------------------
+# Modelos (funções sem dependência do Streamlit)
 # ----------------------------------------------------------------------------
 def baixar_modelos():
     for caminho, url in MODEL_URLS.items():
@@ -68,7 +105,7 @@ def criar_modelos():
 @st.cache_resource
 def garantir_modelos():
     baixar_modelos()
-    return criar_modelos()  # instância usada nas abas de cadastro (thread principal)
+    return criar_modelos()
 
 
 # ----------------------------------------------------------------------------
@@ -85,7 +122,7 @@ def salvar_db(db: dict):
 
 
 # ----------------------------------------------------------------------------
-# Utilidades de visão computacional (cadastro)
+# Utilidades de visão computacional
 # ----------------------------------------------------------------------------
 def decodificar(arquivo) -> np.ndarray:
     dados = np.frombuffer(arquivo.getvalue(), np.uint8)
@@ -119,6 +156,19 @@ def identificar(embedding: np.ndarray, db: dict, limiar: float):
     if melhor_score >= limiar:
         return melhor_nome, melhor_score
     return None, melhor_score
+
+
+def analisar_frame(img: np.ndarray, db: dict, limiar: float):
+    """Detecta e identifica todos os rostos em um frame. Devolve lista de
+    ((x, y, w, h), nome | None, score)."""
+    rostos = detectar_rostos(img)
+    _, recognizer = garantir_modelos()
+    saida = []
+    for rosto in rostos:
+        emb = recognizer.feature(recognizer.alignCrop(img, rosto)).flatten()
+        nome, score = identificar(emb, db, limiar)
+        saida.append((rosto[:4].astype(int), nome, score))
+    return saida
 
 
 # ----------------------------------------------------------------------------
@@ -155,75 +205,13 @@ def desenhar_resultados(img_bgr: np.ndarray, resultados) -> np.ndarray:
     return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
 
 
-# ----------------------------------------------------------------------------
-# Processador de vídeo ao vivo
-# ----------------------------------------------------------------------------
-class ReconhecedorAoVivo(VideoProcessorBase):
-    def __init__(self):
-        self.detector, self.recognizer = criar_modelos()
-        self.lock = threading.Lock()
-        self.nomes: list[str] = []
-        self.matriz: np.ndarray | None = None  # embeddings normalizados (N x 128)
-        self.limiar = COSINE_THRESHOLD_PADRAO
-        self.resultado: list = []              # [(nome | None, score)] para a interface
-        self._ultimos: list = []               # [((x,y,w,h), nome, score)] para desenho
-        self._contador = 0
-
-    # chamado pela thread principal do Streamlit
-    def atualizar(self, db: dict, limiar: float):
-        nomes, vetores = [], []
-        for nome, embs in db.items():
-            for e in embs:
-                v = np.array(e, dtype=np.float32)
-                vetores.append(v / np.linalg.norm(v))
-                nomes.append(nome)
-        matriz = np.stack(vetores) if vetores else None
-        with self.lock:
-            self.nomes, self.matriz, self.limiar = nomes, matriz, limiar
-
-    def obter_resultado(self):
-        with self.lock:
-            return list(self.resultado)
-
-    def _analisar(self, img):
-        h, w = img.shape[:2]
-        self.detector.setInputSize((w, h))
-        _, rostos = self.detector.detect(img)
-        saida = []
-        if rostos is None:
-            return saida
-        with self.lock:
-            nomes, matriz, limiar = self.nomes, self.matriz, self.limiar
-        for rosto in rostos:
-            emb = self.recognizer.feature(self.recognizer.alignCrop(img, rosto)).flatten()
-            emb = emb / np.linalg.norm(emb)
-            nome, score = None, 0.0
-            if matriz is not None:
-                scores = matriz @ emb
-                i = int(np.argmax(scores))
-                score = float(scores[i])
-                if score >= limiar:
-                    nome = nomes[i]
-            saida.append((rosto[:4].astype(int), nome, score))
-        return saida
-
-    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
-        img = frame.to_ndarray(format="bgr24")
-        self._contador += 1
-        if self._contador % ANALISAR_A_CADA_N_FRAMES == 1:
-            self._ultimos = self._analisar(img)
-            with self.lock:
-                self.resultado = [(n, s) for (_, n, s) in self._ultimos]
-        return av.VideoFrame.from_ndarray(desenhar_resultados(img, self._ultimos), format="bgr24")
-
-
-def mostrar_status(placeholder, resultado):
+def mostrar_status(placeholder, resultados):
     with placeholder.container():
-        if not resultado:
-            st.info("🔎 Procurando rosto...")
+        if not resultados:
+            st.info("🔎 Nenhum rosto na imagem atual...")
             return
-        for i, (nome, score) in enumerate(resultado, start=1):
-            prefixo = f"Rosto #{i}: " if len(resultado) > 1 else ""
+        for i, (_box, nome, score) in enumerate(resultados, start=1):
+            prefixo = f"Rosto #{i}: " if len(resultados) > 1 else ""
             if nome:
                 st.success(f"{prefixo}**{nome}** — ✅ AUTORIZADO (similaridade {score:.2f})")
             else:
@@ -233,8 +221,8 @@ def mostrar_status(placeholder, resultado):
 # ----------------------------------------------------------------------------
 # Interface
 # ----------------------------------------------------------------------------
-st.set_page_config(page_title="Reconhecimento Facial", page_icon="🧑", layout="centered")
-st.title("🧑 Reconhecimento Facial")
+st.set_page_config(page_title="Reconhecimento Facial - Cognex", page_icon="🧑", layout="centered")
+st.title("🧑 Reconhecimento Facial — Câmera Cognex")
 
 with st.spinner("Carregando modelos (a primeira vez baixa os arquivos)..."):
     garantir_modelos()
@@ -248,6 +236,7 @@ with st.sidebar:
         help="Quanto maior, mais rígido (menos falsos positivos, mais falsos negativos).",
     )
     st.metric("Pessoas cadastradas", len(db))
+    st.caption(f"Câmera: {CAMERA_IP}")
 
 aba_vivo, aba_cadastrar, aba_gerenciar = st.tabs(["🎥 Ao vivo", "➕ Cadastrar", "🗂️ Cadastros"])
 
@@ -255,19 +244,41 @@ aba_vivo, aba_cadastrar, aba_gerenciar = st.tabs(["🎥 Ao vivo", "➕ Cadastrar
 with aba_cadastrar:
     st.subheader("Cadastrar novo rosto")
     nome_novo = st.text_input("Nome da pessoa", key="nome_novo").strip()
-    modo = st.radio("Fonte da imagem", ["Câmera", "Enviar arquivo"], horizontal=True)
-    if modo == "Câmera":
-        arquivo = st.camera_input("Tire a foto", key="cam_cadastro")
-        st.caption("Se a câmera não abrir, pare o vídeo da aba **Ao vivo** ou use **Enviar arquivo**.")
+    modo = st.radio("Fonte da imagem", ["Câmera Cognex", "Enviar arquivo"], horizontal=True)
+
+    arquivo = None
+    img_cognex = None
+    if modo == "Câmera Cognex":
+        if st.button("📸 Capturar da câmera Cognex"):
+            with st.spinner("Pegando imagem da câmera..."):
+                img_cognex = pegar_frame_cognex()
+            if img_cognex is None:
+                st.error(
+                    "Não consegui pegar imagem da câmera. Confira se ela está "
+                    "Online, com Trigger Continuous, e se o In-Sight Explorer "
+                    "está desconectado dela."
+                )
+            else:
+                st.session_state["img_cadastro"] = img_cognex
+        if "img_cadastro" in st.session_state:
+            img_cognex = st.session_state["img_cadastro"]
     else:
         arquivo = st.file_uploader("Selecione uma imagem", type=["jpg", "jpeg", "png"])
+        if arquivo is not None:
+            st.session_state.pop("img_cadastro", None)
 
+    img = None
     if arquivo is not None:
         img = decodificar(arquivo)
+    elif img_cognex is not None:
+        img = img_cognex
+
+    if img is not None:
         rostos = detectar_rostos(img)
 
         if len(rostos) == 0:
             st.warning("Nenhum rosto detectado. Tente com melhor iluminação e de frente.")
+            st.image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
         elif len(rostos) > 1:
             st.warning(f"{len(rostos)} rostos detectados. Use uma foto com apenas uma pessoa.")
             st.image(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
@@ -291,6 +302,7 @@ with aba_cadastrar:
                 nome_arquivo = "".join(c if c.isalnum() else "_" for c in nome_novo)
                 cv2.imwrite(str(IMAGES_DIR / f"{nome_arquivo}_{int(time.time())}.jpg"), img)
 
+                st.session_state.pop("img_cadastro", None)
                 st.success(f"✅ {nome_novo} cadastrado(a)! ({len(db[nome_novo])} foto(s) no total)")
                 st.caption("Dica: cadastre 2–3 fotos por pessoa (ângulos/iluminações diferentes) "
                            "para melhorar a precisão.")
@@ -312,27 +324,60 @@ with aba_gerenciar:
             st.rerun()
 
 # ------------------------------- AO VIVO ------------------------------------
-# IMPORTANTE: esta aba fica por último no script porque contém um laço de
-# atualização contínua; ele não pode bloquear a execução das outras abas.
 with aba_vivo:
-    st.subheader("Reconhecimento ao vivo")
+    st.subheader("Reconhecimento ao vivo (câmera Cognex)")
     db_vivo = carregar_db()
     if not db_vivo:
         st.info("Nenhum rosto cadastrado ainda. Use a aba **Cadastrar** primeiro.")
 
-    ctx = webrtc_streamer(
-        key="reconhecimento-ao-vivo",
-        video_processor_factory=ReconhecedorAoVivo,
-        rtc_configuration=RTC_CONFIG,
-        media_stream_constraints={"video": {"width": 640, "height": 480}, "audio": False},
-        async_processing=True,
-    )
-    status = st.empty()
+    if "ligado" not in st.session_state:
+        st.session_state["ligado"] = False
 
-    if ctx.video_processor:
-        ctx.video_processor.atualizar(db_vivo, limiar)
-        while ctx.state.playing:
-            mostrar_status(status, ctx.video_processor.obter_resultado())
-            time.sleep(0.2)
-    else:
-        status.info("Clique em **START** e permita o acesso à câmera.")
+    col_start, col_stop = st.columns(2)
+    if col_start.button("▶️ Iniciar", type="primary", disabled=st.session_state["ligado"]):
+        st.session_state["ligado"] = True
+        st.rerun()
+    if col_stop.button("⏹️ Parar", disabled=not st.session_state["ligado"]):
+        st.session_state["ligado"] = False
+        st.rerun()
+
+    # Usamos um "fragment" para que só esta parte da tela seja atualizada a
+    # cada intervalo, em vez da página inteira (st.rerun() recarregava tudo e
+    # fazia a página voltar pro topo, travando o scroll).
+    # Área de altura fixa: assim, quando a imagem muda de tamanho a cada
+    # atualização, só o conteúdo de DENTRO dela rola/reflui - a página em
+    # volta não se mexe, então o scroll geral não "sobe sozinho" mais.
+    area_vivo = st.container(height=560)
+
+    @st.fragment(run_every=INTERVALO_ENTRE_FRAMES if st.session_state["ligado"] else None)
+    def _area_ao_vivo():
+        with area_vivo:
+            frame_placeholder = st.empty()
+            status_placeholder = st.empty()
+
+            if not st.session_state["ligado"]:
+                frame_placeholder.info("Clique em **▶️ Iniciar** para começar a ver a câmera Cognex ao vivo.")
+                return
+
+            frame = pegar_frame_cognex()
+
+            if frame is None:
+                status_placeholder.error(
+                    "Não consegui pegar imagem da câmera Cognex agora. Confira: "
+                    "ela está Online com Trigger Continuous? O In-Sight Explorer "
+                    "está desconectado dela?"
+                )
+            else:
+                # Padroniza o tamanho do frame antes de exibir: se o tamanho
+                # mudasse a cada imagem, o layout da página reflui e o
+                # navegador rola sozinho.
+                frame = cv2.resize(frame, (640, 480))
+                resultados = analisar_frame(frame, db_vivo, limiar)
+                frame_anotado = desenhar_resultados(frame, resultados)
+                frame_placeholder.image(
+                    cv2.cvtColor(frame_anotado, cv2.COLOR_BGR2RGB),
+                    width=640,
+                )
+                mostrar_status(status_placeholder, resultados)
+
+    _area_ao_vivo()
